@@ -1,16 +1,15 @@
 #![no_std]
 #![no_main]
 
-use panic_halt as _;
+use ch32_hal::usb::EndpointDataBuffer512;
+use ch32_hal::usbhs::{Driver, Instance, InterruptHandler, WakeupInterruptHandler};
+use ch32_hal::{self as hal, bind_interrupts, peripherals, Config};
 use embassy_executor::Spawner;
 use embassy_futures::join::join;
-use ch32_hal::usb::EndpointDataBuffer512;
-use ch32_hal::usbhs::{Driver};
-use ch32_hal::{self as hal, bind_interrupts, peripherals, Config};
-use ch32_hal::usbhs::{InterruptHandler, WakeupInterruptHandler, Instance};
-use embassy_usb::Builder;
-use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
+use embassy_usb::class::cdc_acm::device::{CdcAcmClass, State};
 use embassy_usb::driver::EndpointError;
+use embassy_usb::Builder;
+use panic_halt as _;
 
 bind_interrupts!(struct Irq {
     USBHS => InterruptHandler<peripherals::USBHS>;
@@ -25,10 +24,10 @@ async fn main(_spawner: Spawner) {
     };
     let p = hal::init(cfg);
 
-
     // Create the driver, from the HAL.
-    let mut buffer: [EndpointDataBuffer512; 4] = core::array::from_fn(|_| EndpointDataBuffer512::default());
-    let driver = Driver::new(p.USBHS, Irq,  p.PB7, p.PB6, &mut buffer);
+    // EP0 + interrupt IN + two buffers for each bulk direction.
+    let mut buffer: [EndpointDataBuffer512; 6] = core::array::from_fn(|_| EndpointDataBuffer512::default());
+    let driver = Driver::new(p.USBHS, Irq, p.PB7, p.PB6, &mut buffer);
 
     // Create embassy-usb Config
     let mut config = embassy_usb::Config::new(0xc0de, 0xcafe);
@@ -55,7 +54,7 @@ async fn main(_spawner: Spawner) {
     );
 
     // Create classes on the builder.
-    let mut class = CdcAcmClass::new(&mut builder, &mut state, 512);
+    let mut class = CdcAcmClass::new_double_buffered(&mut builder, &mut state, 512);
 
     // Build the builder.
     let mut usb = builder.build();
@@ -87,7 +86,9 @@ impl From<EndpointError> for Disconnected {
     }
 }
 
-async fn echo<'d, T: Instance + 'd, const NR_EP: usize, const SIZE: usize>(class: &mut CdcAcmClass<'d, Driver<'d, T, NR_EP, SIZE>>) -> Result<(), Disconnected> {
+async fn echo<'d, T: Instance + 'd, const NR_EP: usize, const SIZE: usize>(
+    class: &mut CdcAcmClass<'d, Driver<'d, T, NR_EP, SIZE>>,
+) -> Result<(), Disconnected> {
     let mut buf = [0; 512];
     loop {
         let n = class.read_packet(&mut buf).await?;

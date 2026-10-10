@@ -1,0 +1,16 @@
+[package]
+name = "ch32-hal-usb-buffering-tests"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Test the shared buffer allocator and queues on the host, without compiling
+# the RISC-V-only HAL and runtime.
+[lib]
+path = "../../src/usb/mod.rs"
+
+[dependencies]
+embassy-usb-driver = { git = "https://github.com/embassy-rs/embassy", rev = "27d398592b8a8c415c54eb04a0893aa9ef20316d" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(otg)', 'cfg(usbd)', 'cfg(usbhs_v3)'] }

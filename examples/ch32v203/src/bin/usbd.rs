@@ -1,14 +1,15 @@
 #![no_std]
 #![no_main]
 
+use ch32_hal as hal;
 use embassy_executor::Spawner;
 use embassy_futures::join::join;
-use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
+use embassy_usb::class::cdc_acm::device::{CdcAcmClass, State};
 use embassy_usb::driver::EndpointError;
 use embassy_usb::Builder;
 use hal::bind_interrupts;
 use hal::usbd::{Driver, Instance};
-use {ch32_hal as hal, panic_halt as _};
+use panic_halt as _;
 
 bind_interrupts!(struct Irqs {
     USB_LP_CAN1_RX0 => hal::usbd::InterruptHandler<hal::peripherals::USBD>;
@@ -60,7 +61,7 @@ async fn main(_spawner: Spawner) {
     );
 
     // Create classes on the builder.
-    let mut class = CdcAcmClass::new(&mut builder, &mut state, 64);
+    let mut class = CdcAcmClass::new_double_buffered(&mut builder, &mut state, 64);
 
     // Build the builder.
     let mut usb = builder.build();

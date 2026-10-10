@@ -64,6 +64,32 @@ For a full list of chip capabilities and peripherals, check the [ch32-data](http
 
 - For USB OTGFS and HS, look at the `mod.rs` respsectively to understand what is / is not tested.
 
+### USB double buffering
+
+USBD and USBHS support Embassy's opt-in double-buffered bulk endpoints. Use
+`CdcAcmClass::new_double_buffered()` instead of `new()`, or request double-buffered
+bulk endpoints through the USB builder. Ordinary endpoint allocation remains
+single-buffered. See the CH32V203 `usbd` and CH32V307 `usb_hs_serial` examples.
+
+- Each double-buffered endpoint reserves its hardware endpoint number for one
+  direction only. It cannot share that number with an endpoint in the other direction.
+- USBD allocates twice the packet storage from its 512-byte USB SRAM.
+- USBHS consumes two entries in the caller-provided DMA buffer pool per bulk
+  endpoint. A double-buffered CDC class needs six entries including EP0 and the
+  notification endpoint.
+- Completions are handled in the ISR so the next buffer can be used while the
+  application processes the previous packet. Hardware validation is still needed.
+
+The new API is not yet released on crates.io, so the HAL's USB driver dependency
+and USB examples use the same fixed Embassy Git revision. Applications must use
+that revision for `embassy-usb` too; mixing registry and Git USB driver crates
+creates incompatible driver traits. Use the examples' Git-source `embassy-time`
+patch to share the released timer driver with the HAL. Other HAL Embassy
+dependencies remain unchanged.
+
+Run the host-side allocation and queue tests with
+`cargo test --manifest-path tests/usb-buffering/Cargo.toml`.
+
 ### Important: ROM/RAM Split Configuration (CH32V2/V3)
 
 > **Warning**

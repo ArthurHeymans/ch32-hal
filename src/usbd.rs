@@ -4,6 +4,7 @@
 
 #![macro_use]
 
+use core::cell::RefCell;
 use core::future::poll_fn;
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +22,7 @@ use crate::pac::usbd::regs;
 use crate::pac::usbd::vals::{EpType, Stat};
 use crate::pac::{EXTEND, USBRAM};
 use crate::peripheral::RccPeripheral;
+use crate::usb::double_buffer::{RxQueue, TxQueue};
 use crate::{interrupt, Peri, PeripheralType};
 
 /// Interrupt handler.
@@ -81,6 +83,34 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
         if istr.ctr() {
             let index = istr.ep_id() as usize;
             let mut epr = regs.epr(index).read();
+            // EP_KIND is DBL_BUF only for bulk endpoints (EP0 uses STATUS_OUT).
+            if epr.ep_type() == EpType::BULK && epr.ep_kind() {
+                critical_section::with(|cs| {
+                    let mut states = DOUBLE_BUFFERED.borrow(cs).borrow_mut();
+                    match states[index].as_mut() {
+                        Some(DoubleState::In(queue)) if epr.ctr_tx() => {
+                            let mut w = invariant(epr);
+                            w.set_ctr_tx(false);
+                            regs.epr(index).write_value(w);
+                            if queue.complete() && matches!(epr.stat_tx(), Stat::VALID | Stat::NAK) {
+                                release_bulk_in::<T>(index);
+                            }
+                            EP_IN_WAKERS[index].wake();
+                        }
+                        Some(DoubleState::Out(queue)) if epr.ctr_rx() => {
+                            let mut w = invariant(epr);
+                            w.set_ctr_rx(false);
+                            regs.epr(index).write_value(w);
+                            if queue.complete() && matches!(epr.stat_rx(), Stat::VALID | Stat::NAK) {
+                                release_bulk_out::<T>(index);
+                            }
+                            EP_OUT_WAKERS[index].wake();
+                        }
+                        _ => {}
+                    }
+                });
+                return;
+            }
             if epr.ctr_rx() {
                 if index == 0 && epr.setup() {
                     EP0_SETUP.store(true, Ordering::Relaxed);
@@ -116,6 +146,15 @@ static IRQ_RESET: AtomicBool = AtomicBool::new(false);
 static IRQ_SUSPEND: AtomicBool = AtomicBool::new(false);
 static IRQ_RESUME: AtomicBool = AtomicBool::new(false);
 
+#[derive(Clone, Copy)]
+enum DoubleState {
+    In(TxQueue),
+    Out(RxQueue),
+}
+
+static DOUBLE_BUFFERED: critical_section::Mutex<RefCell<[Option<DoubleState>; EP_COUNT]>> =
+    critical_section::Mutex::new(RefCell::new([None; EP_COUNT]));
+
 fn convert_type(t: EndpointType) -> EpType {
     match t {
         EndpointType::Bulk => EpType::BULK,
@@ -133,6 +172,80 @@ fn invariant(mut r: regs::Epr) -> regs::Epr {
     r.set_stat_rx(Stat::from_bits(0));
     r.set_stat_tx(Stat::from_bits(0));
     r
+}
+
+// Called inside a critical section. Toggle SW_BUF separately from STAT:
+// a buffer handoff can itself clear the hardware's conflict NAK.
+fn release_bulk_in<T: Instance>(index: usize) {
+    let reg = T::regs().epr(index);
+    let mut w = invariant(reg.read());
+    w.set_dtog_rx(true);
+    reg.write_value(w);
+    let r = reg.read();
+    if r.stat_tx() == Stat::NAK {
+        let mut w = invariant(r);
+        w.set_stat_tx(Stat::from_bits(Stat::NAK.to_bits() ^ Stat::VALID.to_bits()));
+        reg.write_value(w);
+    }
+}
+
+fn release_bulk_out<T: Instance>(index: usize) {
+    let reg = T::regs().epr(index);
+    let mut w = invariant(reg.read());
+    w.set_dtog_tx(true);
+    reg.write_value(w);
+    let r = reg.read();
+    if r.stat_rx() == Stat::NAK {
+        let mut w = invariant(r);
+        w.set_stat_rx(Stat::from_bits(Stat::NAK.to_bits() ^ Stat::VALID.to_bits()));
+        reg.write_value(w);
+    }
+}
+
+fn reset_bulk_in<T: Instance>(index: usize, stat: Stat, queue: &mut TxQueue) {
+    let reg = T::regs().epr(index);
+    loop {
+        let r = reg.read();
+        if r.stat_tx() == Stat::DISABLED {
+            break;
+        }
+        let mut w = invariant(r);
+        w.set_stat_tx(r.stat_tx());
+        reg.write_value(w);
+    }
+    let r = reg.read();
+    let mut w = invariant(r);
+    w.set_ep_kind(true);
+    w.set_dtog_tx(r.dtog_tx()); // DATA0 / hardware buffer 0
+    w.set_dtog_rx(r.dtog_rx());
+    w.set_stat_tx(stat);
+    w.set_ctr_tx(false);
+    reg.write_value(w);
+    *queue = TxQueue::new();
+}
+
+fn reset_bulk_out<T: Instance>(index: usize, stat: Stat, queue: &mut RxQueue) {
+    let reg = T::regs().epr(index);
+    loop {
+        let r = reg.read();
+        if r.stat_rx() == Stat::DISABLED {
+            break;
+        }
+        let mut w = invariant(r);
+        w.set_stat_rx(r.stat_rx());
+        reg.write_value(w);
+    }
+    btable::reset_out_len(index, 0);
+    btable::reset_out_len(index, 1);
+    let r = reg.read();
+    let mut w = invariant(r);
+    w.set_ep_kind(true);
+    w.set_dtog_rx(r.dtog_rx());
+    w.set_dtog_tx(!r.dtog_tx()); // SW_BUF=1: USB may receive into buffer 0
+    w.set_stat_rx(stat);
+    w.set_ctr_rx(false);
+    reg.write_value(w);
+    *queue = RxQueue::new();
 }
 
 fn align_len_up(len: u16) -> u16 {
@@ -170,6 +283,24 @@ mod btable {
     pub(super) fn read_out_len<T: Instance>(index: usize) -> u16 {
         USBRAM.mem(index * 4 + 3).read()
     }
+
+    pub(super) fn reset_out_len(index: usize, buffer: usize) {
+        let count = USBRAM.mem(index * 4 + buffer * 2 + 1);
+        count.write_value(count.read() & !0x03ff);
+    }
+
+    pub(super) fn write_double(index: usize, buffer: usize, addr: u16, count: u16) {
+        USBRAM.mem(index * 4 + buffer * 2).write_value(addr);
+        write_double_len(index, buffer, count);
+    }
+
+    pub(super) fn write_double_len(index: usize, buffer: usize, count: u16) {
+        USBRAM.mem(index * 4 + buffer * 2 + 1).write_value(count);
+    }
+
+    pub(super) fn read_double_len(index: usize, buffer: usize) -> usize {
+        (USBRAM.mem(index * 4 + buffer * 2 + 1).read() & 0x03ff) as usize
+    }
 }
 
 struct EndpointBuffer<T: Instance> {
@@ -179,6 +310,14 @@ struct EndpointBuffer<T: Instance> {
 }
 
 impl<T: Instance> EndpointBuffer<T> {
+    fn half(&self, buffer: usize) -> Self {
+        Self {
+            addr: self.addr + buffer as u16 * self.len,
+            len: self.len,
+            _phantom: PhantomData,
+        }
+    }
+
     fn read(&mut self, buf: &mut [u8]) {
         assert!(buf.len() <= self.len as usize);
         for i in 0..(buf.len() + USBRAM_ALIGN - 1) / USBRAM_ALIGN {
@@ -213,6 +352,7 @@ struct EndpointData {
 pub struct Driver<'d, T: Instance> {
     phantom: PhantomData<&'d mut T>,
     alloc: [EndpointData; EP_COUNT],
+    double_buffered: u16,
     ep_mem_free: u16, // first free address in EP mem, in bytes.
 }
 
@@ -257,6 +397,8 @@ impl<'d, T: Instance> Driver<'d, T> {
 
         regs.btable().write(|w| w.set_btable(0));
 
+        critical_section::with(|cs| *DOUBLE_BUFFERED.borrow(cs).borrow_mut() = [None; EP_COUNT]);
+
         // Initialize the bus so that it signals that power is available
         BUS_WAKER.wake();
 
@@ -267,6 +409,7 @@ impl<'d, T: Instance> Driver<'d, T> {
                 used_in: false,
                 used_out: false,
             }; EP_COUNT],
+            double_buffered: 0,
             ep_mem_free: EP_COUNT as u16 * 8, // for each EP, 4 regs, so 8 bytes
         }
     }
@@ -297,7 +440,6 @@ impl<'d, T: Instance> Driver<'d, T> {
             // Isochronous endpoints are always double-buffered.
             // Their corresponding endpoint/channel registers are forced to be unidirectional.
             // Do not reuse this index.
-            // FIXME: Bulk endpoints can be double buffered, but are not in the current implementation.
             return false;
         }
 
@@ -307,6 +449,59 @@ impl<'d, T: Instance> Driver<'d, T> {
         };
 
         !used || (ep.ep_type == ep_type && !used_dir)
+    }
+
+    fn alloc_double_buffered<D: Dir>(
+        &mut self,
+        ep_addr: Option<EndpointAddress>,
+        max_packet_size: u16,
+    ) -> Result<Endpoint<'d, T, D>, EndpointAllocError> {
+        if !matches!(max_packet_size, 8 | 16 | 32 | 64) || ep_addr.is_some_and(|addr| addr.direction() != D::dir()) {
+            return Err(EndpointAllocError);
+        }
+        let available = |i: usize| i != 0 && self.alloc.get(i).is_some_and(|ep| !ep.used_in && !ep.used_out);
+        let index = match ep_addr {
+            Some(addr) => available(addr.index()).then_some(addr.index()),
+            None => (1..EP_COUNT).find(|&i| available(i)),
+        }
+        .ok_or(EndpointAllocError)?;
+        let (len, count) = match D::dir() {
+            Direction::In => (align_len_up(max_packet_size), 0),
+            Direction::Out => calc_out_len(max_packet_size),
+        };
+        if self.ep_mem_free + len * 2 > USBRAM_SIZE as u16 {
+            return Err(EndpointAllocError);
+        }
+        let addr = self.alloc_ep_mem(len * 2);
+        btable::write_double(index, 0, addr, count);
+        btable::write_double(index, 1, addr + len, count);
+        self.alloc[index] = EndpointData {
+            ep_type: EndpointType::Bulk,
+            used_in: true,
+            used_out: true,
+        };
+        self.double_buffered |= 1 << index;
+        critical_section::with(|cs| {
+            DOUBLE_BUFFERED.borrow(cs).borrow_mut()[index] = Some(match D::dir() {
+                Direction::In => DoubleState::In(TxQueue::new()),
+                Direction::Out => DoubleState::Out(RxQueue::new()),
+            });
+        });
+        Ok(Endpoint {
+            _phantom: PhantomData,
+            info: EndpointInfo {
+                addr: EndpointAddress::from_parts(index, D::dir()),
+                ep_type: EndpointType::Bulk,
+                max_packet_size,
+                interval_ms: 0,
+            },
+            buf: EndpointBuffer {
+                addr,
+                len,
+                _phantom: PhantomData,
+            },
+            double_buffered: true,
+        })
     }
 
     fn alloc_endpoint<D: Dir>(
@@ -375,6 +570,7 @@ impl<'d, T: Instance> Driver<'d, T> {
                 interval_ms,
             },
             buf,
+            double_buffered: false,
         })
     }
 }
@@ -403,6 +599,22 @@ impl<'d, T: Instance> driver::Driver<'d> for Driver<'d, T> {
         interval_ms: u8,
     ) -> Result<Self::EndpointOut, driver::EndpointAllocError> {
         self.alloc_endpoint(ep_type, ep_addr, max_packet_size, interval_ms)
+    }
+
+    fn alloc_endpoint_bulk_in_double_buffered(
+        &mut self,
+        ep_addr: Option<EndpointAddress>,
+        max_packet_size: u16,
+    ) -> Result<Self::EndpointIn, EndpointAllocError> {
+        self.alloc_double_buffered(ep_addr, max_packet_size)
+    }
+
+    fn alloc_endpoint_bulk_out_double_buffered(
+        &mut self,
+        ep_addr: Option<EndpointAddress>,
+        max_packet_size: u16,
+    ) -> Result<Self::EndpointOut, EndpointAllocError> {
+        self.alloc_double_buffered(ep_addr, max_packet_size)
     }
 
     fn start(mut self, control_max_packet_size: u16) -> (Self::Bus, Self::ControlPipe) {
@@ -440,6 +652,7 @@ impl<'d, T: Instance> driver::Driver<'d> for Driver<'d, T> {
             Bus {
                 phantom: PhantomData,
                 ep_types,
+                double_buffered: self.double_buffered,
                 inited: false,
             },
             ControlPipe {
@@ -456,6 +669,7 @@ impl<'d, T: Instance> driver::Driver<'d> for Driver<'d, T> {
 pub struct Bus<'d, T: Instance> {
     phantom: PhantomData<&'d mut T>,
     ep_types: [EpType; EP_COUNT - 1],
+    double_buffered: u16,
     inited: bool,
 }
 
@@ -498,6 +712,17 @@ impl<'d, T: Instance> driver::Bus for Bus<'d, T> {
                     })
                 }
 
+                critical_section::with(|cs| {
+                    let mut states = DOUBLE_BUFFERED.borrow(cs).borrow_mut();
+                    for (i, state) in states.iter_mut().enumerate().skip(1) {
+                        match state {
+                            Some(DoubleState::In(q)) => reset_bulk_in::<T>(i, Stat::DISABLED, q),
+                            Some(DoubleState::Out(q)) => reset_bulk_out::<T>(i, Stat::DISABLED, q),
+                            None => {}
+                        }
+                    }
+                });
+
                 for w in &EP_IN_WAKERS {
                     w.wake()
                 }
@@ -519,6 +744,28 @@ impl<'d, T: Instance> driver::Bus for Bus<'d, T> {
     }
 
     fn endpoint_set_stalled(&mut self, ep_addr: EndpointAddress, stalled: bool) {
+        let index = ep_addr.index();
+        if self.double_buffered & (1 << index) != 0 {
+            critical_section::with(|cs| {
+                let mut states = DOUBLE_BUFFERED.borrow(cs).borrow_mut();
+                match (ep_addr.direction(), states[index].as_mut()) {
+                    (Direction::In, Some(DoubleState::In(q))) => {
+                        if T::regs().epr(index).read().stat_tx() != Stat::DISABLED {
+                            reset_bulk_in::<T>(index, if stalled { Stat::STALL } else { Stat::NAK }, q);
+                        }
+                        EP_IN_WAKERS[index].wake();
+                    }
+                    (Direction::Out, Some(DoubleState::Out(q))) => {
+                        if T::regs().epr(index).read().stat_rx() != Stat::DISABLED {
+                            reset_bulk_out::<T>(index, if stalled { Stat::STALL } else { Stat::VALID }, q);
+                        }
+                        EP_OUT_WAKERS[index].wake();
+                    }
+                    _ => {}
+                }
+            });
+            return;
+        }
         // This can race, so do a retry loop.
         let reg = T::regs().epr(ep_addr.index() as _);
         match ep_addr.direction() {
@@ -573,6 +820,24 @@ impl<'d, T: Instance> driver::Bus for Bus<'d, T> {
     }
 
     fn endpoint_set_enabled(&mut self, ep_addr: EndpointAddress, enabled: bool) {
+        let index = ep_addr.index();
+        if self.double_buffered & (1 << index) != 0 {
+            critical_section::with(|cs| {
+                let mut states = DOUBLE_BUFFERED.borrow(cs).borrow_mut();
+                match (ep_addr.direction(), states[index].as_mut()) {
+                    (Direction::In, Some(DoubleState::In(q))) => {
+                        reset_bulk_in::<T>(index, if enabled { Stat::NAK } else { Stat::DISABLED }, q);
+                        EP_IN_WAKERS[index].wake();
+                    }
+                    (Direction::Out, Some(DoubleState::Out(q))) => {
+                        reset_bulk_out::<T>(index, if enabled { Stat::VALID } else { Stat::DISABLED }, q);
+                        EP_OUT_WAKERS[index].wake();
+                    }
+                    _ => {}
+                }
+            });
+            return;
+        }
         // This can race, so do a retry loop.
         let reg = T::regs().epr(ep_addr.index() as _);
         match ep_addr.direction() {
@@ -644,6 +909,7 @@ pub struct Endpoint<'d, T: Instance, D> {
     _phantom: PhantomData<(&'d mut T, D)>,
     info: EndpointInfo,
     buf: EndpointBuffer<T>,
+    double_buffered: bool,
 }
 
 impl<'d, T: Instance, D> Endpoint<'d, T, D> {
@@ -704,8 +970,47 @@ impl<'d, T: Instance> driver::Endpoint for Endpoint<'d, T, Out> {
     }
 }
 
+impl<'d, T: Instance> Endpoint<'d, T, Out> {
+    async fn read_double_buffered(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
+        let index = self.info.addr.index();
+        poll_fn(|cx| {
+            EP_OUT_WAKERS[index].register(cx.waker());
+            critical_section::with(|cs| {
+                let r = T::regs().epr(index).read();
+                if r.stat_rx() == Stat::DISABLED || IRQ_RESET.load(Ordering::Acquire) {
+                    return Poll::Ready(Err(EndpointError::Disabled));
+                }
+                if r.stat_rx() == Stat::STALL {
+                    return Poll::Pending;
+                }
+                let mut states = DOUBLE_BUFFERED.borrow(cs).borrow_mut();
+                let Some(DoubleState::Out(q)) = states[index].as_mut() else {
+                    return Poll::Ready(Err(EndpointError::Disabled));
+                };
+                let Some(buffer) = q.next_packet() else {
+                    return Poll::Pending;
+                };
+                let len = btable::read_double_len(index, buffer);
+                if len > buf.len() {
+                    return Poll::Ready(Err(EndpointError::BufferOverflow));
+                }
+                self.buf.half(buffer).read(&mut buf[..len]);
+                btable::reset_out_len(index, buffer);
+                if q.consume() {
+                    release_bulk_out::<T>(index);
+                }
+                Poll::Ready(Ok(len))
+            })
+        })
+        .await
+    }
+}
+
 impl<'d, T: Instance> driver::EndpointOut for Endpoint<'d, T, Out> {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
+        if self.double_buffered {
+            return self.read_double_buffered(buf).await;
+        }
         let index = self.info.addr.index();
         let stat = poll_fn(|cx| {
             EP_OUT_WAKERS[index].register(cx.waker());
@@ -739,10 +1044,45 @@ impl<'d, T: Instance> driver::EndpointOut for Endpoint<'d, T, Out> {
     }
 }
 
+impl<'d, T: Instance> Endpoint<'d, T, In> {
+    async fn write_double_buffered(&mut self, buf: &[u8]) -> Result<(), EndpointError> {
+        let index = self.info.addr.index();
+        poll_fn(|cx| {
+            EP_IN_WAKERS[index].register(cx.waker());
+            critical_section::with(|cs| {
+                let r = T::regs().epr(index).read();
+                if r.stat_tx() == Stat::DISABLED || IRQ_RESET.load(Ordering::Acquire) {
+                    return Poll::Ready(Err(EndpointError::Disabled));
+                }
+                if r.stat_tx() == Stat::STALL {
+                    return Poll::Pending;
+                }
+                let mut states = DOUBLE_BUFFERED.borrow(cs).borrow_mut();
+                let Some(DoubleState::In(q)) = states[index].as_mut() else {
+                    return Poll::Ready(Err(EndpointError::Disabled));
+                };
+                let Some(buffer) = q.free_buffer() else {
+                    return Poll::Pending;
+                };
+                self.buf.half(buffer).write(buf);
+                btable::write_double_len(index, buffer, buf.len() as u16);
+                if q.enqueue() {
+                    release_bulk_in::<T>(index);
+                }
+                Poll::Ready(Ok(()))
+            })
+        })
+        .await
+    }
+}
+
 impl<'d, T: Instance> driver::EndpointIn for Endpoint<'d, T, In> {
     async fn write(&mut self, buf: &[u8]) -> Result<(), EndpointError> {
         if buf.len() > self.info.max_packet_size as usize {
             return Err(EndpointError::BufferOverflow);
+        }
+        if self.double_buffered {
+            return self.write_double_buffered(buf).await;
         }
 
         let index = self.info.addr.index();

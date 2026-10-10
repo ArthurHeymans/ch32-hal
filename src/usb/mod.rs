@@ -1,9 +1,11 @@
 use embassy_usb_driver::EndpointAllocError;
 
+#[cfg(any(usbd, usbhs_v3, test))]
+pub(crate) mod double_buffer;
+
 /// Allocates endpoint buffers from a caller-provided pool.
 pub struct EndpointBufferAllocator<'d, const NR_EP: usize, const SIZE: usize> {
-    ep_buffer: &'d mut [EndpointDataBuffer<SIZE>; NR_EP],
-    ep_next: usize,
+    ep_buffer: core::slice::IterMut<'d, EndpointDataBuffer<SIZE>>,
 }
 
 /// Compile-time validation for buffer sizes
@@ -14,31 +16,37 @@ const fn validate_buffer_size(size: usize) -> bool {
 impl<'d, const NR_EP: usize, const SIZE: usize> EndpointBufferAllocator<'d, NR_EP, SIZE> {
     pub fn new(ep_buffer: &'d mut [EndpointDataBuffer<SIZE>; NR_EP]) -> Self {
         const { assert!(validate_buffer_size(SIZE), "Invalid buffer size") };
-        Self { ep_buffer, ep_next: 0 }
+        Self {
+            ep_buffer: ep_buffer.iter_mut(),
+        }
+    }
+
+    /// Reserve both buffers atomically: a failed allocation consumes neither.
+    #[cfg(any(usbhs_v3, test))]
+    pub(crate) fn alloc_double_buffered(
+        &mut self,
+        max_packet_size: u16,
+    ) -> Result<[EndpointData<'d, SIZE>; 2], EndpointAllocError> {
+        if self.ep_buffer.len() < 2 || max_packet_size == 0 || max_packet_size as usize > SIZE {
+            return Err(EndpointAllocError);
+        }
+        Ok([
+            self.alloc_endpoint(max_packet_size)?,
+            self.alloc_endpoint(max_packet_size)?,
+        ])
     }
 
     pub fn alloc_endpoint(
         &mut self,
         max_packet_size: u16,
     ) -> Result<EndpointData<'d, SIZE>, embassy_usb_driver::EndpointAllocError> {
-        if self.ep_next >= NR_EP {
-            error!("out of endpoint buffers");
+        if max_packet_size == 0 || max_packet_size as usize > SIZE {
             return Err(EndpointAllocError);
         }
-
-        let ep_buf_idx = self.ep_next;
-        self.ep_next += 1;
-
-        assert!(
-            max_packet_size as usize <= SIZE,
-            "max_packet_size {} exceeds buffer size {}",
-            max_packet_size,
-            SIZE
-        );
-
+        let buffer = self.ep_buffer.next().ok_or(EndpointAllocError)?;
         Ok(EndpointData {
             max_packet_size,
-            buffer: unsafe { core::mem::transmute(&self.ep_buffer[ep_buf_idx] as *const EndpointDataBuffer<SIZE>) },
+            buffer,
         })
     }
 }
@@ -129,3 +137,42 @@ impl Dir for Out {}
 /// Marker type for the control endpoint
 pub struct InOut;
 impl Dir for InOut {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn double_allocation_reserves_distinct_buffers() {
+        let mut pool: [EndpointDataBuffer64; 2] = core::array::from_fn(|_| Default::default());
+        let mut allocator = EndpointBufferAllocator::new(&mut pool);
+        let [first, second] = allocator.alloc_double_buffered(64).unwrap();
+        assert_ne!(first.addr(), second.addr());
+        first.buffer.data[0] = 1;
+        second.buffer.data[0] = 2;
+        assert_eq!(first.buffer.data[0], 1);
+        assert_eq!(second.buffer.data[0], 2);
+        assert!(allocator.alloc_endpoint(64).is_err());
+    }
+
+    #[test]
+    fn failed_double_allocation_does_not_consume_remaining_buffer() {
+        let mut pool: [EndpointDataBuffer64; 3] = core::array::from_fn(|_| Default::default());
+        let last = pool[2].addr();
+        let mut allocator = EndpointBufferAllocator::new(&mut pool);
+        let _ = allocator.alloc_double_buffered(64).unwrap();
+        assert!(allocator.alloc_double_buffered(64).is_err());
+        assert_eq!(allocator.alloc_endpoint(64).unwrap().addr(), last);
+    }
+
+    #[test]
+    fn invalid_packet_size_does_not_consume_buffers() {
+        let mut pool: [EndpointDataBuffer64; 2] = core::array::from_fn(|_| Default::default());
+        let mut allocator = EndpointBufferAllocator::new(&mut pool);
+        for size in [0, 65, u16::MAX] {
+            assert!(allocator.alloc_endpoint(size).is_err());
+            assert!(allocator.alloc_double_buffered(size).is_err());
+        }
+        assert!(allocator.alloc_double_buffered(64).is_ok());
+    }
+}
