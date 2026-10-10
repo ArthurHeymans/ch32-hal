@@ -79,7 +79,7 @@ impl<const SIZE: usize> Default for EndpointDataBuffer<SIZE> {
 }
 
 impl<const SIZE: usize> EndpointDataBuffer<SIZE> {
-    #[cfg(any(otg, usbhs_v3))]
+    #[cfg(any(otg, usbhs_v3, test))]
     pub(crate) fn read_volatile(&self, buf: &mut [u8]) {
         assert!(buf.len() <= self.data.len());
         let len = buf.len();
@@ -89,7 +89,7 @@ impl<const SIZE: usize> EndpointDataBuffer<SIZE> {
         }
     }
 
-    #[cfg(any(otg, usbhs_v3))]
+    #[cfg(any(otg, usbhs_v3, test))]
     pub(crate) fn write_volatile(&mut self, buf: &[u8]) {
         assert!(buf.len() <= self.data.len());
         let len = buf.len();

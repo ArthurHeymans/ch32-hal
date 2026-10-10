@@ -2,7 +2,7 @@ use core::future::poll_fn;
 use core::marker::PhantomData;
 use core::task::Poll;
 
-use ch32_metapac::usbhs::vals::{EpRxResponse, EpTog, EpTxResponse, UsbToken};
+use ch32_metapac::usbhs::vals::{EpRxResponse, EpTxResponse, UsbToken};
 use embassy_usb_driver::{Direction, EndpointError, EndpointIn, EndpointInfo, EndpointOut, EndpointType};
 
 use super::{arm_bulk_in, arm_bulk_out, DoubleState, EndpointData, Instance, DOUBLE_BUFFERED, EP_WAKERS};
@@ -148,42 +148,51 @@ impl<'d, T: Instance, D: Dir, const SIZE: usize> Endpoint<'d, T, D, SIZE> {
         let index = self.info.addr.index();
 
         poll_fn(|ctx| {
-            super::EP_WAKERS[index].register(ctx.waker());
-
-            let transfer = d.int_fg().read().transfer();
-            let status = r.int_st().read();
-            if transfer && status.endp() == index as u8 {
-                let res = match status.token() {
-                    UsbToken::OUT => {
-                        let len = r.rx_len().read() as usize;
-                        if len <= buf.len() {
-                            self.data.buffer.read_volatile(&mut buf[..len]);
-                            Poll::Ready(Ok(len))
-                        } else {
-                            Poll::Ready(Err(EndpointError::BufferOverflow))
+            EP_WAKERS[index].register(ctx.waker());
+            critical_section::with(|cs| {
+                if !self.is_enabled() || r.int_fg().read().bus_rst() {
+                    return Poll::Ready(Err(EndpointError::Disabled));
+                }
+                let transfer = d.int_fg().read().transfer();
+                let status = r.int_st().read();
+                if transfer && status.endp() == index as u8 {
+                    let res = match status.token() {
+                        UsbToken::OUT => {
+                            let len = r.rx_len().read() as usize;
+                            if len <= buf.len() {
+                                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                                self.data.buffer.read_volatile(&mut buf[..len]);
+                                Poll::Ready(Ok(len))
+                            } else {
+                                Poll::Ready(Err(EndpointError::BufferOverflow))
+                            }
                         }
-                    }
-                    token => {
-                        error!("unexpected USB Token {}, aborting", token.to_bits());
-                        Poll::Ready(Err(EndpointError::Disabled))
-                    }
-                };
-
-                d.ep_rx_ctrl(index).modify(|v| {
-                    v.set_mask_uep_r_res(EpRxResponse::NAK);
-                    v.set_mask_uep_r_tog(if let EpTog::DATA0 = v.mask_uep_r_tog() {
-                        EpTog::DATA1
-                    } else {
-                        EpTog::DATA0
+                        token => {
+                            error!("unexpected USB Token {}, aborting", token.to_bits());
+                            Poll::Ready(Err(EndpointError::Disabled))
+                        }
+                    };
+                    let reset = core::mem::take(&mut super::SINGLE_TOGGLE_RESET.borrow(cs).borrow_mut()[index]);
+                    d.ep_rx_ctrl(index).modify(|v| {
+                        if v.mask_uep_r_res() != EpRxResponse::STALL {
+                            v.set_mask_uep_r_res(EpRxResponse::NAK);
+                        }
+                        if !reset {
+                            v.set_mask_uep_r_tog(super::next_toggle(v.mask_uep_r_tog()));
+                        }
                     });
-                });
-
-                d.int_fg().write(|w| w.set_transfer(true));
-                critical_section::with(|_| d.int_en().modify(|w| w.set_transfer(true)));
-                res
-            } else {
-                Poll::Pending
-            }
+                    d.int_fg().write(|w| w.set_transfer(true));
+                    d.int_en().modify(|w| w.set_transfer(true));
+                    res
+                } else {
+                    // EP0 is armed by ControlPipe. Other reads must also re-arm
+                    // after clear-halt without overwriting an active STALL.
+                    if index != 0 && d.ep_rx_ctrl(index).read().mask_uep_r_res() != EpRxResponse::STALL {
+                        d.ep_rx_ctrl(index).modify(|v| v.set_mask_uep_r_res(EpRxResponse::ACK));
+                    }
+                    Poll::Pending
+                }
+            })
         })
         .await
     }
@@ -209,32 +218,42 @@ impl<'d, T: Instance, D: Dir, const SIZE: usize> Endpoint<'d, T, D, SIZE> {
 
         poll_fn(|ctx| {
             EP_WAKERS[index].register(ctx.waker());
-
-            let transfer = d.int_fg().read().transfer();
-            let status = r.int_st().read();
-            if transfer && status.endp() == index as u8 {
-                let res = match status.token() {
-                    UsbToken::IN => Poll::Ready(Ok(())),
-                    token => {
-                        error!("unexpected USB Token {}, aborting", token.to_bits());
-                        Poll::Ready(Err(EndpointError::Disabled))
-                    }
-                };
-                d.ep_tx_ctrl(index).modify(|v| {
-                    v.set_mask_uep_t_res(EpTxResponse::NAK);
-                    v.set_mask_uep_t_tog(if let EpTog::DATA0 = v.mask_uep_t_tog() {
-                        EpTog::DATA1
-                    } else {
-                        EpTog::DATA0
+            critical_section::with(|cs| {
+                if !self.is_enabled() || r.int_fg().read().bus_rst() {
+                    return Poll::Ready(Err(EndpointError::Disabled));
+                }
+                let transfer = d.int_fg().read().transfer();
+                let status = r.int_st().read();
+                if transfer && status.endp() == index as u8 {
+                    let res = match status.token() {
+                        UsbToken::IN => Poll::Ready(Ok(())),
+                        token => {
+                            error!("unexpected USB Token {}, aborting", token.to_bits());
+                            Poll::Ready(Err(EndpointError::Disabled))
+                        }
+                    };
+                    let reset = core::mem::take(&mut super::SINGLE_TOGGLE_RESET.borrow(cs).borrow_mut()[index]);
+                    d.ep_tx_ctrl(index).modify(|v| {
+                        if v.mask_uep_t_res() != EpTxResponse::STALL {
+                            v.set_mask_uep_t_res(EpTxResponse::NAK);
+                        }
+                        if !reset {
+                            v.set_mask_uep_t_tog(super::next_toggle(v.mask_uep_t_tog()));
+                        }
                     });
-                });
-
-                d.int_fg().write(|w| w.set_transfer(true));
-                critical_section::with(|_| d.int_en().modify(|w| w.set_transfer(true)));
-                res
-            } else {
-                Poll::Pending
-            }
+                    d.int_fg().write(|w| w.set_transfer(true));
+                    d.int_en().modify(|w| w.set_transfer(true));
+                    res
+                } else {
+                    // Keep the packet/length intact while halted and retry it
+                    // with DATA0 when clear-halt wakes this pending write.
+                    if index != 0 && d.ep_tx_ctrl(index).read().mask_uep_t_res() != EpTxResponse::STALL {
+                        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                        d.ep_tx_ctrl(index).modify(|v| v.set_mask_uep_t_res(EpTxResponse::ACK));
+                    }
+                    Poll::Pending
+                }
+            })
         })
         .await
     }
@@ -260,18 +279,11 @@ impl<'d, T: Instance, const SIZE: usize> EndpointOut for Endpoint<'d, T, Out, SI
             return Err(EndpointError::Disabled);
         }
 
-        let d = T::dregs();
-        let index = self.info.addr.index();
-
         // The buffer must be at least as large as the endpoint's max_packet_size
         // to avoid potential buffer overflow when receiving data
         if buf.len() < self.data.max_packet_size as usize {
             return Err(EndpointError::BufferOverflow);
         }
-
-        d.ep_rx_ctrl(index).modify(|v| {
-            v.set_mask_uep_r_res(EpRxResponse::ACK);
-        });
 
         self.data_out(buf).await
     }
@@ -290,11 +302,25 @@ impl<'d, T: Instance, const SIZE: usize> EndpointIn for Endpoint<'d, T, In, SIZE
         let d = T::dregs();
         let index = self.info.addr.index();
 
-        self.data_in_write_buffer(buf)?;
-
-        d.ep_tx_ctrl(index).modify(|v| {
-            v.set_mask_uep_t_res(EpTxResponse::ACK);
-        });
+        if buf.len() > self.data.max_packet_size as usize {
+            return Err(EndpointError::BufferOverflow);
+        }
+        poll_fn(|cx| {
+            EP_WAKERS[index].register(cx.waker());
+            critical_section::with(|_| {
+                if !self.is_enabled() || T::regs().int_fg().read().bus_rst() {
+                    return Poll::Ready(Err(EndpointError::Disabled));
+                }
+                if d.ep_tx_ctrl(index).read().mask_uep_t_res() == EpTxResponse::STALL {
+                    return Poll::Pending;
+                }
+                self.data_in_write_buffer(buf)?;
+                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                d.ep_tx_ctrl(index).modify(|v| v.set_mask_uep_t_res(EpTxResponse::ACK));
+                Poll::Ready(Ok(()))
+            })
+        })
+        .await?;
 
         self.data_in_transfer().await
     }

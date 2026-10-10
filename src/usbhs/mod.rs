@@ -60,6 +60,20 @@ const NEW_AW: AtomicWaker = AtomicWaker::new();
 static BUS_WAKER: AtomicWaker = NEW_AW;
 static EP_WAKERS: [AtomicWaker; MAX_NR_EP] = [NEW_AW; MAX_NR_EP];
 
+// A completion pending across CLEAR_FEATURE must not advance the reset DATA0 toggle.
+static SINGLE_TOGGLE_RESET: critical_section::Mutex<RefCell<[bool; MAX_NR_EP]>> =
+    critical_section::Mutex::new(RefCell::new([false; MAX_NR_EP]));
+
+fn enable_interrupts<T: Instance>() {
+    T::regs().int_en().write(|w| {
+        w.set_fifo_ov(true);
+        w.set_setup_act(true);
+        w.set_suspend(true);
+        w.set_bus_rst(true);
+        w.set_transfer(true);
+    });
+}
+
 #[derive(Clone, Copy)]
 enum DoubleState {
     In { queue: TxQueue, lengths: [u16; 2] },
@@ -69,11 +83,14 @@ enum DoubleState {
 static DOUBLE_BUFFERED: critical_section::Mutex<RefCell<[Option<DoubleState>; MAX_NR_EP]>> =
     critical_section::Mutex::new(RefCell::new([None; MAX_NR_EP]));
 
-fn discard_double_completion<T: Instance>(index: usize, token: UsbToken) {
+fn discard_completion<T: Instance>(index: usize, token: UsbToken) {
     let r = T::regs();
     let status = r.int_st().read();
     if r.int_fg().read().transfer() && status.endp() as usize == index && status.token() == token {
         r.int_fg().write(|w| w.set_transfer(true));
+        if !r.int_fg().read().bus_rst() {
+            r.int_en().modify(|w| w.set_transfer(true));
+        }
     }
 }
 
@@ -151,8 +168,9 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
         assert!(!flag.fifo_ov());
 
         if flag.bus_rst() {
-            //mask the interrupt and let the main thread handle it
-            r.int_en().modify(|w| w.set_bus_rst(false));
+            // Leave all flags pending for Bus::poll, but mask every source so
+            // a simultaneous completion/setup/suspend cannot retrigger the ISR.
+            r.int_en().write_value(Default::default());
             BUS_WAKER.wake();
             return; // Bus::poll discards pending transfers before resetting queues.
         };
@@ -255,16 +273,12 @@ impl<'d, T: Instance, const NR_EP: usize, const SIZE: usize> Driver<'d, T, NR_EP
             w.set_speed_type(SpeedType::HIGHSPEED);
         });
 
-        r.int_en().write(|w| {
-            w.set_dev_nak(false);
-            w.set_fifo_ov(true);
-            w.set_setup_act(true);
-            w.set_suspend(true);
-            w.set_bus_rst(true);
-            w.set_transfer(true);
-        });
+        enable_interrupts::<T>();
 
-        critical_section::with(|cs| *DOUBLE_BUFFERED.borrow(cs).borrow_mut() = [None; MAX_NR_EP]);
+        critical_section::with(|cs| {
+            *DOUBLE_BUFFERED.borrow(cs).borrow_mut() = [None; MAX_NR_EP];
+            *SINGLE_TOGGLE_RESET.borrow(cs).borrow_mut() = [false; MAX_NR_EP];
+        });
         let mut allocated = Bitmap::new();
         allocated.set(0, true); // EP0 is allocated separately in start().
         Self {
@@ -467,11 +481,9 @@ impl<'d, T: Instance> Bus<'d, T> {
             w.set_transfer(true);
             w.set_setup_act(true);
         });
-        d.int_en().modify(|w| {
-            w.set_transfer(true);
-            w.set_setup_act(true);
-        });
+        enable_interrupts::<T>();
         critical_section::with(|cs| {
+            *SINGLE_TOGGLE_RESET.borrow(cs).borrow_mut() = [false; MAX_NR_EP];
             for state in DOUBLE_BUFFERED.borrow(cs).borrow_mut().iter_mut().flatten() {
                 match state {
                     DoubleState::In { queue, lengths } => {
@@ -503,7 +515,7 @@ impl<'d, T: Instance> Bus<'d, T> {
             match (ep_addr.direction(), states[index].as_mut()) {
                 (Direction::In, Some(DoubleState::In { queue, lengths })) => {
                     d.ep_config().modify(|w| w.set_t_en(index - 1, false));
-                    discard_double_completion::<T>(index, UsbToken::IN);
+                    discard_completion::<T>(index, UsbToken::IN);
                     *queue = TxQueue::new();
                     *lengths = [0; 2];
                     d.ep_t_len(index).write(|w| w.set_len(0));
@@ -520,7 +532,7 @@ impl<'d, T: Instance> Bus<'d, T> {
                 }
                 (Direction::Out, Some(DoubleState::Out { queue, lengths })) => {
                     d.ep_config().modify(|w| w.set_r_en(index - 1, false));
-                    discard_double_completion::<T>(index, UsbToken::OUT);
+                    discard_completion::<T>(index, UsbToken::OUT);
                     *queue = RxQueue::new();
                     *lengths = [0; 2];
                     d.ep_rx_ctrl(index).write(|w| {
@@ -600,22 +612,29 @@ impl<'d, T: Instance> embassy_usb_driver::Bus for Bus<'d, T> {
             return;
         }
 
-        critical_section::with(|_| match ep_addr.direction() {
-            Direction::Out => {
-                T::dregs().ep_config().modify(|v| v.set_r_en(index - 1, enabled));
-                T::dregs().ep_rx_ctrl(index).write(|v| {
-                    v.set_mask_uep_r_tog(EpTog::DATA0);
-                    v.set_mask_uep_r_res(EpRxResponse::NAK);
-                    v.set_r_tog_auto(false);
-                });
-            }
-            Direction::In => {
-                T::dregs().ep_config().modify(|v| v.set_t_en(index - 1, enabled));
-                T::dregs().ep_tx_ctrl(index).write(|v| {
-                    v.set_mask_uep_t_tog(EpTog::DATA0);
-                    v.set_mask_uep_t_res(EpTxResponse::NAK);
-                    v.set_t_tog_auto(false);
-                });
+        critical_section::with(|cs| {
+            SINGLE_TOGGLE_RESET.borrow(cs).borrow_mut()[index] = false;
+            match ep_addr.direction() {
+                Direction::Out => {
+                    T::dregs().ep_config().modify(|v| v.set_r_en(index - 1, false));
+                    discard_completion::<T>(index, UsbToken::OUT);
+                    T::dregs().ep_rx_ctrl(index).write(|v| {
+                        v.set_mask_uep_r_tog(EpTog::DATA0);
+                        v.set_mask_uep_r_res(EpRxResponse::NAK);
+                        v.set_r_tog_auto(false);
+                    });
+                    T::dregs().ep_config().modify(|v| v.set_r_en(index - 1, enabled));
+                }
+                Direction::In => {
+                    T::dregs().ep_config().modify(|v| v.set_t_en(index - 1, false));
+                    discard_completion::<T>(index, UsbToken::IN);
+                    T::dregs().ep_tx_ctrl(index).write(|v| {
+                        v.set_mask_uep_t_tog(EpTog::DATA0);
+                        v.set_mask_uep_t_res(EpTxResponse::NAK);
+                        v.set_t_tog_auto(false);
+                    });
+                    T::dregs().ep_config().modify(|v| v.set_t_en(index - 1, enabled));
+                }
             }
         });
         EP_WAKERS[ep_addr.index()].wake();
@@ -623,7 +642,7 @@ impl<'d, T: Instance> embassy_usb_driver::Bus for Bus<'d, T> {
 
     fn endpoint_set_stalled(&mut self, ep_addr: EndpointAddress, stalled: bool) {
         let index = ep_addr.index();
-        critical_section::with(|_| {
+        critical_section::with(|cs| {
             let d = T::dregs();
             let enabled = index == 0
                 || match ep_addr.direction() {
@@ -632,6 +651,15 @@ impl<'d, T: Instance> embassy_usb_driver::Bus for Bus<'d, T> {
                 };
             if !enabled || self.configure_double_buffered(ep_addr, enabled, stalled) {
                 return;
+            }
+            if index != 0 && !stalled {
+                let status = d.int_st().read();
+                let token = match ep_addr.direction() {
+                    Direction::In => UsbToken::IN,
+                    Direction::Out => UsbToken::OUT,
+                };
+                SINGLE_TOGGLE_RESET.borrow(cs).borrow_mut()[index] =
+                    d.int_fg().read().transfer() && status.endp() as usize == index && status.token() == token;
             }
             match ep_addr.direction() {
                 Direction::In => d.ep_tx_ctrl(index).modify(|w| {
@@ -717,3 +745,7 @@ foreach_peripheral!(
 
 pin_trait!(DmPin, Instance);
 pin_trait!(DpPin, Instance);
+
+#[cfg(all(test, not(target_os = "none")))]
+#[path = "../../tests/usb-buffering/usbhs_tests.rs"]
+mod tests;

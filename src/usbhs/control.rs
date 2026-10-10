@@ -38,6 +38,9 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::ControlPipe for Con
 
             let flag = r.int_fg().read();
 
+            if flag.bus_rst() {
+                return Poll::Pending;
+            }
             if flag.setup_act() {
                 d.ep_rx_ctrl(0).write(|w| w.set_mask_uep_r_res(EpRxResponse::NAK));
                 d.ep_tx_ctrl(0).write(|w| w.set_mask_uep_t_res(EpTxResponse::NAK));
@@ -49,10 +52,12 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::ControlPipe for Con
                     w.set_transfer(true);
                 });
                 critical_section::with(|_| {
-                    r.int_en().modify(|w| {
-                        w.set_setup_act(true);
-                        w.set_transfer(true);
-                    });
+                    if !r.int_fg().read().bus_rst() {
+                        r.int_en().modify(|w| {
+                            w.set_setup_act(true);
+                            w.set_transfer(true);
+                        });
+                    }
                 });
                 Poll::Ready(data)
             } else {
@@ -111,6 +116,9 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::ControlPipe for Con
             poll_fn(|ctx| {
                 EP_WAKERS[0].register(ctx.waker());
 
+                if r.int_fg().read().bus_rst() {
+                    return Poll::Ready(Err(EndpointError::Disabled));
+                }
                 let transfer = d.int_fg().read().transfer();
                 let status = d.int_st().read();
 
@@ -135,7 +143,11 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::ControlPipe for Con
                         v.set_mask_uep_r_res(EpRxResponse::NAK);
                     });
                     d.int_fg().write(|w| w.set_transfer(true));
-                    critical_section::with(|_| r.int_en().modify(|v| v.set_transfer(true)));
+                    critical_section::with(|_| {
+                        if !r.int_fg().read().bus_rst() {
+                            r.int_en().modify(|v| v.set_transfer(true));
+                        }
+                    });
                     res
                 } else {
                     Poll::Pending
