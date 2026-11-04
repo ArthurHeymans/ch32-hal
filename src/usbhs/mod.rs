@@ -165,7 +165,11 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
         let r = T::regs();
         let flag = r.int_fg().read();
 
-        assert!(!flag.fifo_ov());
+        // A FIFO overflow loses at most the packet in flight; the host retries
+        // it. Acknowledge the flag rather than halting the device.
+        if flag.fifo_ov() {
+            r.int_fg().write(|w| w.set_fifo_ov(true));
+        }
 
         if flag.bus_rst() {
             // Leave all flags pending for Bus::poll, but mask every source so
@@ -204,9 +208,11 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
                     EP_WAKERS[status.endp() as usize].wake();
                     r.int_en().modify(|w| w.set_transfer(false));
                 }
-                // SETUP
-                t @ (UsbToken::SOF | UsbToken::SETUP) => {
-                    panic!("received token {}", t as u8)
+                // SETUP_ACT reports setup packets; a transfer completion with a
+                // SETUP or SOF token carries no endpoint data. Acknowledge it
+                // like WCH's USBHS_IRQHandler default case does.
+                UsbToken::SOF | UsbToken::SETUP => {
+                    r.int_fg().write(|v| v.set_transfer(true));
                 }
             }
         }
@@ -222,7 +228,9 @@ pub struct WakeupInterruptHandler<T: Instance> {
 
 impl<T: Instance> interrupt::typelevel::Handler<T::WakeupInterrupt> for WakeupInterruptHandler<T> {
     unsafe fn on_interrupt() {
-        todo!()
+        // Remote wakeup is not supported and the driver never enables this
+        // interrupt; if it fires anyway, mask it instead of panicking.
+        T::WakeupInterrupt::disable();
     }
 }
 

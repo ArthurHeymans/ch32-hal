@@ -97,6 +97,25 @@ fn completion(token: UsbToken, len: u16) {
 }
 
 #[test]
+fn unexpected_transfer_tokens_and_fifo_overflow_are_acknowledged() {
+    for token in [UsbToken::SETUP, UsbToken::SOF] {
+        let (_lock, _bus) = bus();
+        completion(token, 0);
+        Mock::regs().int_fg().write(|w| {
+            w.set_transfer(true);
+            w.set_fifo_ov(true);
+        });
+        // Used to assert/panic, halting the whole bridge.
+        unsafe { <InterruptHandler<Mock> as interrupt::typelevel::Handler<Irq>>::on_interrupt() };
+        // No endpoint completed: the transfer source stays enabled, and the
+        // last write is the transfer W1C acknowledge.
+        assert!(Mock::regs().int_en().read().transfer());
+        let flags = Mock::regs().int_fg().read();
+        assert!(flags.transfer() && !flags.fifo_ov());
+    }
+}
+
+#[test]
 fn simultaneous_reset_masks_all_sources_until_bus_poll() {
     let (_lock, mut bus) = bus();
     Mock::regs().int_fg().write(|w| {

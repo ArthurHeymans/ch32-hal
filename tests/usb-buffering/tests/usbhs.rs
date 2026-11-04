@@ -50,6 +50,7 @@ mod interrupt {
         pub trait Interrupt {
             fn unpend() {}
             unsafe fn enable() {}
+            fn disable() {}
         }
         pub trait Handler<T: Interrupt> {
             unsafe fn on_interrupt();
