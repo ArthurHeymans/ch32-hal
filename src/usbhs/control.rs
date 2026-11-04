@@ -168,7 +168,11 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::ControlPipe for Con
             w.set_mask_uep_t_res(EpTxResponse::ACK);
         });
 
-        unwrap!(self.ep0.data_in_transfer().await);
+        // A bus reset (or a host that gives up) during the status stage is
+        // legal; the next SETUP restarts the control state machine.
+        if self.ep0.data_in_transfer().await.is_err() {
+            trace!("control accept: status stage aborted");
+        }
     }
 
     async fn reject(&mut self) {
