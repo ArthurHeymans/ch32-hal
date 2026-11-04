@@ -164,6 +164,7 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
     unsafe fn on_interrupt() {
         let r = T::regs();
         let flag = r.int_fg().read();
+        trace!("[USBHS] irq fg={:#04x} st={:#04x}", flag.0, r.int_st().read().0);
 
         // A FIFO overflow loses at most the packet in flight; the host retries
         // it. Acknowledge the flag rather than halting the device.

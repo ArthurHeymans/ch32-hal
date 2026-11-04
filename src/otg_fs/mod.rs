@@ -71,6 +71,11 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
     unsafe fn on_interrupt() {
         let regs = T::regs();
         let int_fg = regs.int_fg().read();
+        trace!(
+            "[USBFS] irq fg={:#04x} st={:#04x}",
+            int_fg.0,
+            regs.int_st().read().0
+        );
 
         if int_fg.fifo_ov() {
             panic!("overflow");
