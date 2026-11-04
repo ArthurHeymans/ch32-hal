@@ -90,9 +90,10 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointIn for Endp
 
         // Write buffer, txLen, and ACK
         self.data.buffer.write_volatile(buf);
-        regs.uep_t_len(ep).write_value(buf.len() as u8);
+        super::set_tx_len::<T>(ep, buf.len());
+        // T_TOG is the toggle of the packet about to be sent; it advances only
+        // once the host has acknowledged the packet.
         regs.uep_tx_ctrl(ep).modify(|v| {
-            v.set_t_tog(!v.t_tog());
             v.set_mask_t_res(EpTxResponse::ACK);
         });
 
@@ -102,12 +103,13 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointIn for Endp
 
             let ret = if regs.int_fg().read().transfer() {
                 let status = regs.int_st().read();
-                if status.mask_uis_endp() as usize == ep {
+                if status.mask_uis_endp() as usize == ep && status.mask_token() != UsbToken::SETUP {
                     let token = status.mask_token();
                     let ret = match token {
                         UsbToken::IN => {
                             regs.uep_tx_ctrl(ep).modify(|v| {
                                 v.set_mask_t_res(EpTxResponse::NAK);
+                                v.set_t_tog(!v.t_tog());
                             });
                             Poll::Ready(Ok(()))
                         }
@@ -146,8 +148,9 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointOut for End
 
         // Tx Ctrl should be NAK
 
+        // R_TOG is the toggle expected next; it advances only when a packet
+        // with that toggle arrives.
         regs.uep_rx_ctrl(ep).modify(|v| {
-            v.set_r_tog(!v.r_tog());
             v.set_mask_r_res(EpRxResponse::ACK);
         });
 
@@ -157,14 +160,25 @@ impl<'d, T: Instance, const SIZE: usize> embassy_usb_driver::EndpointOut for End
 
             let ret = if regs.int_fg().read().transfer() {
                 let status = regs.int_st().read();
-                if status.mask_uis_endp() as usize == ep {
+                if status.mask_uis_endp() as usize == ep && status.mask_token() != UsbToken::SETUP {
                     let ret = match status.mask_token() {
+                        UsbToken::OUT if !status.tog_ok() => {
+                            // Retransmission of a packet we already have (our
+                            // ACK was lost): drop it and keep receiving.
+                            regs.int_fg().write(|v| v.set_transfer(true));
+                            unsafe { T::Interrupt::enable() };
+                            return Poll::Pending;
+                        }
                         UsbToken::OUT => {
                             // upper bits are reserved (0)
                             let len = regs.rx_len().read().0 as usize;
-
-                            self.data.buffer.read_volatile(&mut buf[..len]);
-                            Poll::Ready(Ok(len))
+                            if len > buf.len() {
+                                Poll::Ready(Err(EndpointError::BufferOverflow))
+                            } else {
+                                self.data.buffer.read_volatile(&mut buf[..len]);
+                                regs.uep_rx_ctrl(ep).modify(|v| v.set_r_tog(!v.r_tog()));
+                                Poll::Ready(Ok(len))
+                            }
                         }
                         token => {
                             error!("Unexpected USB Token {}", token.to_bits());
@@ -275,7 +289,9 @@ where
 
             let ret = if regs.int_fg().read().transfer() {
                 let status = regs.int_st().read();
-                if status.mask_uis_endp() == 0 {
+                if status.mask_token() == UsbToken::SETUP {
+                    Poll::Ready(Err(EndpointError::Disabled))
+                } else if status.mask_uis_endp() == 0 {
                     let res = match status.mask_token() {
                         UsbToken::OUT => {
                             let len = regs.rx_len().read().0 as usize;
@@ -285,7 +301,10 @@ where
                             });
                             Poll::Ready(Ok(len))
                         }
-                        UsbToken::RSVD | UsbToken::IN | UsbToken::SETUP => unreachable!(),
+                        token => {
+                            error!("unexpected USB Token {}, aborting", token.to_bits());
+                            Poll::Ready(Err(EndpointError::Disabled))
+                        }
                     };
 
                     regs.int_fg().write(|v| v.set_transfer(true));
@@ -312,8 +331,7 @@ where
         }
 
         self.ep0_buf.buffer.write_volatile(data);
-        // TODO: manual is wrong here, t_len(3) should be a u16
-        regs.uep_t_len(0).write_value(data.len() as u8);
+        super::set_tx_len::<T>(0, data.len());
 
         if first {
             regs.uep_tx_ctrl(0).write(|v| {
@@ -334,7 +352,9 @@ where
                 let interrupt_flags = regs.int_fg().read();
                 if interrupt_flags.transfer() {
                     let status = regs.int_st().read();
-                    if status.mask_uis_endp() == 0 {
+                    if status.mask_token() == UsbToken::SETUP {
+                        Poll::Ready(Err(EndpointError::Disabled))
+                    } else if status.mask_uis_endp() == 0 {
                         let res = match status.mask_token() {
                             UsbToken::IN => {
                                 regs.uep_tx_ctrl(0).modify(|v| {
@@ -375,7 +395,9 @@ where
 
                 let poll_res = if regs.int_fg().read().transfer() {
                     let status = regs.int_st().read();
-                    if status.mask_uis_endp() == 0 {
+                    if status.mask_token() == UsbToken::SETUP {
+                        Poll::Ready(Err(EndpointError::Disabled))
+                    } else if status.mask_uis_endp() == 0 {
                         let res = match status.mask_token() {
                             UsbToken::OUT => {
                                 if regs.rx_len().read().0 != 0 {
@@ -418,7 +440,7 @@ where
         let regs = T::regs();
 
         // Rx should already be NAK
-        regs.uep_t_len(0).write_value(0);
+        super::set_tx_len::<T>(0, 0);
         regs.uep_tx_ctrl(0).write(|v| {
             v.set_t_tog(true);
             v.set_mask_t_res(EpTxResponse::ACK);
@@ -429,7 +451,9 @@ where
 
             let res = if regs.int_fg().read().transfer() {
                 let status = regs.int_st().read();
-                if status.mask_uis_endp() == 0 {
+                if status.mask_token() == UsbToken::SETUP {
+                    Poll::Ready(())
+                } else if status.mask_uis_endp() == 0 {
                     match status.mask_token() {
                         UsbToken::IN => {
                             // Maybe stall? and unstall when we actually set addr
@@ -438,7 +462,9 @@ where
                             });
                             regs.int_fg().write(|v| v.set_transfer(true));
                         }
-                        token => panic!("Token = {}", token.to_bits()),
+                        // A new SETUP (or anything else) aborts the status
+                        // stage; leave the flag for `setup()` to consume.
+                        token => trace!("control accept aborted by token {}", token.to_bits()),
                     }
                     Poll::Ready(())
                 } else {

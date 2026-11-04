@@ -50,6 +50,19 @@ const NEW_AW: AtomicWaker = AtomicWaker::new();
 static BUS_WAKER: AtomicWaker = NEW_AW;
 static EP_WAKERS: [AtomicWaker; MAX_NR_EP] = [NEW_AW; MAX_NR_EP];
 
+/// Set endpoint `ep`'s transmit length.
+///
+/// `R16_UEPn_T_LEN` is a 16-bit register and UEP3's length field is 10 bits
+/// wide (`[9:0]`) with an undefined reset value. The PAC models it as 8 bits,
+/// so an 8-bit write leaves bits `[9:8]` holding whatever they reset to. UEP3
+/// can then send several hundred bytes in a full-speed packet; the upstream hub
+/// sees babble and disables the port ("disabled by hub (EMI?)").
+pub(crate) fn set_tx_len<T: Instance>(ep: usize, len: usize) {
+    let ptr = T::regs().uep_t_len(ep).as_ptr() as *mut u16;
+    // SAFETY: `uep_t_len(ep)` is the halfword-aligned R16_UEPn_T_LEN register.
+    unsafe { core::ptr::write_volatile(ptr, len as u16) };
+}
+
 pub struct InterruptHandler<T: Instance> {
     _phantom: PhantomData<T>,
 }
@@ -443,6 +456,13 @@ where
                 defmt::panic!("setting non-existent endpoint {} to {}", ep_addr, enabled);
                 #[cfg(not(feature = "defmt"))]
                 panic!()
+            }
+        }
+        // (Re)configuring an endpoint resets its data toggle to DATA0.
+        if enabled && ep_addr.index() != 0 {
+            match ep_addr.direction() {
+                Direction::In => regs.uep_tx_ctrl(ep_addr.index()).modify(|v| v.set_t_tog(false)),
+                Direction::Out => regs.uep_rx_ctrl(ep_addr.index()).modify(|v| v.set_r_tog(false)),
             }
         }
         EP_WAKERS[ep_addr.index() as usize].wake();
